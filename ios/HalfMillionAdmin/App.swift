@@ -119,6 +119,15 @@ enum AuthAPI {
 
 // MARK: - Push token registration (via the relay: validates with FCM dry-run;
 // works regardless of the panel's Firestore rules)
+// MARK: - On-device push diagnostics (surfaced in the notifications card)
+final class PushDiag: ObservableObject {
+    static let shared = PushDiag()
+    @Published var last: String = "push: لم يبدأ بعد"
+    func set(_ s: String) {
+        if Thread.isMainThread { last = s } else { DispatchQueue.main.async { self.last = s } }
+    }
+}
+
 enum PushRegistrar {
     static func register(fcmToken: String) async {
         var req = URLRequest(url: relayURL)
@@ -126,7 +135,13 @@ enum PushRegistrar {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["action": "register", "token": fcmToken, "ua": "hm-admin-ios"]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        _ = try? await URLSession.shared.data(for: req)
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            PushDiag.shared.set("relay register: HTTP \(code)")
+        } catch {
+            PushDiag.shared.set("relay register failed: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -144,25 +159,36 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         Messaging.messaging().apnsToken = deviceToken
+        PushDiag.shared.set("apns: ok")
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         // Self-heal: if permission was granted (in-app card or iOS Settings)
         // make sure APNs registration is alive so FCM can mint a token; the
-        // messaging delegate then registers it with the relay. This is a
-        // no-op-cost call when registration is already current.
+        // messaging delegate then registers it with the relay. When the user
+        // was never asked, ask once on becoming active: this app exists to
+        // deliver order alerts. Denied stays silent (card points to Settings).
         UNUserNotificationCenter.current().getNotificationSettings { s in
-            guard s.authorizationStatus == .authorized
-                    || s.authorizationStatus == .provisional
-                    || s.authorizationStatus == .ephemeral else { return }
-            DispatchQueue.main.async { application.registerForRemoteNotifications() }
+            switch s.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                DispatchQueue.main.async { application.registerForRemoteNotifications() }
+            case .notDetermined:
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                    if granted { DispatchQueue.main.async { application.registerForRemoteNotifications() } }
+                }
+            default:
+                break
+            }
         }
     }
 
-    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {}
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        PushDiag.shared.set("apns failed: \(error.localizedDescription)")
+    }
 
     func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
         guard let t = fcmToken else { return }
+        PushDiag.shared.set("fcm token: received")
         // Never register a token unless the user granted permission.
         UNUserNotificationCenter.current().getNotificationSettings { s in
             guard s.authorizationStatus == .authorized
@@ -299,6 +325,7 @@ struct SplashView: View {
 // MARK: - Notifications card (status + enable/settings)
 struct NotificationsCard: View {
     @State private var status: UNAuthorizationStatus = .notDetermined
+    @ObservedObject private var diag = PushDiag.shared
 
     var body: some View {
         VStack(spacing: 8) {
@@ -315,6 +342,11 @@ struct NotificationsCard: View {
                         .background(brand).foregroundColor(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+            }
+            HStack {
+                Text(diag.last)
+                    .font(.caption2).foregroundColor(.secondary)
+                Spacer()
             }
         }
         .padding(12)
@@ -346,8 +378,16 @@ struct NotificationsCard: View {
             DispatchQueue.main.async {
                 UIApplication.shared.registerForRemoteNotifications()
                 refresh()
-                if granted, let t = Messaging.messaging().fcmToken {
-                    Task { await PushRegistrar.register(fcmToken: t) }
+            }
+            guard granted else { return }
+            Task {
+                // Await the FCM token (waits for APNs under the hood) instead
+                // of reading a possibly-stale snapshot.
+                do {
+                    let t = try await Messaging.messaging().token()
+                    await PushRegistrar.register(fcmToken: t)
+                } catch {
+                    PushDiag.shared.set("fcm token failed: \(error.localizedDescription)")
                 }
             }
         }
