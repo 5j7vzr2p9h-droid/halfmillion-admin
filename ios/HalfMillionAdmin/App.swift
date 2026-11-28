@@ -559,9 +559,54 @@ struct WebScreen: View {
     @State private var offline = false
     @State private var reloadToken = 0
     @State private var showNotif = false
+    @State private var notifStatus: UNAuthorizationStatus = .notDetermined
+
+    private var showNotifBanner: Bool {
+        notifStatus == .notDetermined || notifStatus == .denied
+    }
+
+    private func refreshNotifStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            DispatchQueue.main.async { notifStatus = s.authorizationStatus }
+        }
+    }
+
+    private func enableNotifs() {
+        if notifStatus == .denied {
+            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            DispatchQueue.main.async {
+                UIApplication.shared.registerForRemoteNotifications()
+                refreshNotifStatus()
+            }
+        }
+    }
 
     var body: some View {
-        ZStack {
+        VStack(spacing: 0) {
+            if showNotifBanner {
+                HStack(spacing: 10) {
+                    Image(systemName: "bell.badge.fill")
+                        .font(.system(size: 16))
+                    Text(notifStatus == .denied
+                         ? "الإشعارات متوقفة من الإعدادات - فعّلها عشان توصلك الطلبات"
+                         : "فعّل الإشعارات عشان يوصلك تنبيه مع كل طلب جديد")
+                        .font(.footnote).fontWeight(.medium)
+                    Spacer()
+                    Button("تفعيل") { enableNotifs() }
+                        .font(.footnote).fontWeight(.bold)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(Color.white)
+                        .foregroundColor(brand)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(brand)
+                .foregroundColor(.white)
+            }
+            ZStack {
             WebView(auth: AuthStore.load(), offline: $offline, reloadToken: reloadToken)
                 .ignoresSafeArea(edges: .bottom)
             VStack {
@@ -600,11 +645,16 @@ struct WebScreen: View {
                     }
                 }
             }
+            }
+        }
+        .onAppear { refreshNotifStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            refreshNotifStatus()
         }
         .sheet(isPresented: $showNotif) {
             ScrollView {
             VStack(spacing: 16) {
-                Text("الإعدادات").font(.headline).foregroundColor(brand)
+                Text("الإعدادات والإشعارات").font(.headline).foregroundColor(brand)
                 NotificationsCard()
                 PasswordChangeCard()
                 Button {
